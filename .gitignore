@@ -1,0 +1,41 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Compiled Go binaries & build artifacts
+/bin/
+restapiwithpagination
+restApiWithPaginationApp
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test & coverage outputs
+*.test
+*.out
+coverage.out
+coverage.html
+
+# Go workspace file (if used locally)
+go.work
+go.work.sum
+
+# Local Docker PostgreSQL data volume
+db-data/
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.BKP

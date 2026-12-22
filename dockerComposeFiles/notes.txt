@@ -1,0 +1,12 @@
+Docker compose files for Deployment on Docker Swarm:
+-----------------------------------------------------
+The following 2 docker-compose files are configured for
+deployment on docker swarm as these files contain "deploy" directive:
+
+docker-compose1.yml
+docker-compose2.yml
+
+docker-compose1.yml - This file has minimal configuration for deployment on Docker Swarm
+docker-compose2.yml - This file has extensive configuration for deployment on Docker Swarm.
+
+* Note: Both files works on Docker Swarm.
