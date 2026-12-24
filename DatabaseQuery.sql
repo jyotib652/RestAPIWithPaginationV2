@@ -61,9 +61,9 @@ COMMIT;
 -- Seed users with bcrypt hash for "secret"
 INSERT INTO users (email, first_name, last_name, role, user_active, password)
 VALUES
-('admin@example.com', 'admin', 'admin', 'admin', TRUE, '$2a$12$uIPy9UwEajgu.ogOhic.AePPA/R3bSyPVylUkG07ICEhwgo.Z4Le2'),
-('admin2@example.com', 'admin2', 'admin2', 'viewer', TRUE, '$2a$12$uIPy9UwEajgu.ogOhic.AePPA/R3bSyPVylUkG07ICEhwgo.Z4Le2'),
-('testUser1@example.com', 'testUser1', 'testUser1', 'user', TRUE, '$2a$12$uIPy9UwEajgu.ogOhic.AePPA/R3bSyPVylUkG07ICEhwgo.Z4Le2');
+('admin@example.com', 'admin', 'admin', 'admin', TRUE, '$2a$10$1jq8z/EIB1SZ6nfbQHxvYucndlJOiZqp7Ov/hvVBp4PtSl800EPEq'),
+('admin2@example.com', 'admin2', 'admin2', 'viewer', TRUE, '$2a$10$1jq8z/EIB1SZ6nfbQHxvYucndlJOiZqp7Ov/hvVBp4PtSl800EPEq'),
+('testUser1@example.com', 'testUser1', 'testUser1', 'user', TRUE, '$2a$10$1jq8z/EIB1SZ6nfbQHxvYucndlJOiZqp7Ov/hvVBp4PtSl800EPEq');
 
 
 
@@ -87,6 +87,6 @@ VALUES
 --  Drop Order Matters: Because refresh_tokens.user_id has REFERENCES users(id), running DROP TABLE IF EXISTS "users"; without dropping refresh_tokens first will fail with a dependency error unless you use CASCADE. Dropping refresh_tokens first keeps the reset clean.
 -- Bcrypt Seed Passwords: Right after COMMIT;, update one of your seed users with a real bcrypt hash so you can immediately test POST /api/v1/auth/login
 -- Password hash below corresponds to "secret"
--- UPDATE users
+-- UPDATE users$
 -- SET password = '$2a$12$uIPy9UwEajgu.ogOhic.AePPA/R3bSyPVylUkG07ICEhwgo.Z4Le2'
 -- WHERE email = 'admin@example.com';
