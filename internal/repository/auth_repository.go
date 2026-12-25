@@ -129,14 +129,16 @@ import (
 // }
 
 // // RevokeRefreshToken revokes the entire session family on logout.
-// func (r *AuthRepository) RevokeRefreshToken(ctx context.Context, tokenHash string) error {
-// 	_, err := r.db.Exec(ctx, `
-// 		UPDATE refresh_tokens
-// 		SET revoked = TRUE
-// 		WHERE family_id = (SELECT family_id FROM refresh_tokens WHERE token_hash = $1)
-// 	`, tokenHash)
-// 	return err
-// }
+//
+//	func (r *AuthRepository) RevokeRefreshToken(ctx context.Context, tokenHash string) error {
+//		_, err := r.db.Exec(ctx, `
+//			UPDATE refresh_tokens
+//			SET revoked = TRUE
+//			WHERE family_id = (SELECT family_id FROM refresh_tokens WHERE token_hash = $1)
+//		`, tokenHash)
+//		return err
+//	}
+const txTimeout = 3 * time.Second
 
 var (
 	ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
@@ -184,6 +186,9 @@ func (r *AuthRepository) StoreRefreshToken(ctx context.Context, userID, familyID
 }
 
 func (r *AuthRepository) RotateRefreshToken(ctx context.Context, oldHash, newHash string, newExpiresAt time.Time) (*AuthUser, error) {
+	ctx, cancel := context.WithTimeout(ctx, txTimeout)
+	defer cancel()
+
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err

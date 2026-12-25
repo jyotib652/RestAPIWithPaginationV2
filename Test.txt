@@ -1,0 +1,121 @@
+================================================================================
+RBAC & AUTHENTICATION CURL TEST SUITE (RestApiWithPaginationV2)
+Base URL: http://localhost:8080
+Note: Access tokens expire after 15 minutes (AccessTokenTTL = 15m).
+================================================================================
+
+--------------------------------------------------------------------------------
+1. ADMIN ROLE TESTS (admin@example.com -> role: "admin")
+--------------------------------------------------------------------------------
+
+# 1.1 Login as Admin (200 OK -> copy access_token & refresh_token)
+curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@example.com","password":"secret"}'
+
+# 1.2 Fetch paginated users as Admin (200 OK)
+curl -s "http://localhost:8080/api/v1/users?limit=2" \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"
+
+# 1.3 Fetch next page using cursor as Admin (200 OK)
+curl -s "http://localhost:8080/api/v1/users?limit=2&cursor=<NEXT_CURSOR>" \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"
+
+# 1.4 Fetch single user by ID as Admin (200 OK)
+curl -s "http://localhost:8080/api/v1/users/<USER_ID>" \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"
+
+# 1.5 Create a new user with explicit role as Admin (201 Created — from README.md)
+curl -i -s -X POST http://localhost:8080/api/v1/users \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"newviewer@example.com","first_name":"Jane","last_name":"Doe","password":"password123","role":"viewer"}'
+
+# 1.6 Delete a user as Admin (204 No Content)
+curl -i -s -X DELETE "http://localhost:8080/api/v1/users/<CREATED_USER_ID>" \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"
+
+
+--------------------------------------------------------------------------------
+2. VIEWER ROLE TESTS (admin2@example.com -> role: "viewer")
+--------------------------------------------------------------------------------
+
+# 2.1 Login as Viewer (200 OK -> copy access_token)
+curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin2@example.com","password":"secret"}'
+
+# 2.2 Fetch paginated users as Viewer (200 OK — read allowed)
+curl -i -s "http://localhost:8080/api/v1/users?limit=2" \
+  -H "Authorization: Bearer <VIEWER_ACCESS_TOKEN>"
+
+# 2.3 Attempt to create a user as Viewer (403 Forbidden)
+curl -i -s -X POST http://localhost:8080/api/v1/users \
+  -H "Authorization: Bearer <VIEWER_ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"blocked@example.com","first_name":"Blocked","last_name":"User","password":"password123","role":"user"}'
+
+# 2.4 Attempt to delete a user as Viewer (403 Forbidden — from README.md)
+curl -i -s -X DELETE "http://localhost:8080/api/v1/users/<USER_ID>" \
+  -H "Authorization: Bearer <VIEWER_ACCESS_TOKEN>"
+
+
+--------------------------------------------------------------------------------
+3. STANDARD USER ROLE TESTS (testUser1@example.com -> role: "user")
+--------------------------------------------------------------------------------
+
+# 3.1 Login as User (200 OK -> copy access_token)
+curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"testUser1@example.com","password":"secret"}'
+
+# 3.2 Fetch paginated users as User (200 OK — read allowed)
+curl -i -s "http://localhost:8080/api/v1/users?limit=2" \
+  -H "Authorization: Bearer <USER_ACCESS_TOKEN>"
+
+# 3.3 Attempt to create a user as User (403 Forbidden)
+curl -i -s -X POST http://localhost:8080/api/v1/users \
+  -H "Authorization: Bearer <USER_ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"blocked2@example.com","first_name":"Blocked","last_name":"User","password":"password123"}'
+
+# 3.4 Attempt to delete a user as User (403 Forbidden)
+curl -i -s -X DELETE "http://localhost:8080/api/v1/users/<USER_ID>" \
+  -H "Authorization: Bearer <USER_ACCESS_TOKEN>"
+
+
+--------------------------------------------------------------------------------
+4. UNAUTHENTICATED / INVALID TOKEN TESTS (401 Unauthorized)
+--------------------------------------------------------------------------------
+
+# 4.1 Request protected route without Authorization header (401 Unauthorized)
+curl -i -s "http://localhost:8080/api/v1/users?limit=2"
+
+# 4.2 Request protected route with tampered/invalid Bearer token (401 Unauthorized)
+curl -i -s "http://localhost:8080/api/v1/users?limit=2" \
+  -H "Authorization: Bearer invalid.token.value"
+
+
+--------------------------------------------------------------------------------
+5. REFRESH TOKEN ROTATION & REPLAY DETECTION (from README.md + Security Tests)
+--------------------------------------------------------------------------------
+
+# 5.1 Rotate refresh token (200 OK -> returns new access_token & <REFRESH_TOKEN_2>)
+curl -i -s -X POST http://localhost:8080/api/v1/auth/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<REFRESH_TOKEN_1>"}'
+
+# 5.2 Replay already-used <REFRESH_TOKEN_1> (401 Unauthorized + revokes entire family)
+curl -i -s -X POST http://localhost:8080/api/v1/auth/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<REFRESH_TOKEN_1>"}'
+
+# 5.3 Verify <REFRESH_TOKEN_2> was revoked by replay defense (401 Unauthorized)
+curl -i -s -X POST http://localhost:8080/api/v1/auth/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<REFRESH_TOKEN_2>"}'
+
+# 5.4 Logout / revoke active refresh token family (200 OK)
+curl -i -s -X POST http://localhost:8080/api/v1/auth/logout \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<ACTIVE_REFRESH_TOKEN>"}'
