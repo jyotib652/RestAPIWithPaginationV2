@@ -125,3 +125,64 @@ func TestAuthRepository_Integration(t *testing.T) {
 		assert.Equal(t, 0, unrevoked)
 	})
 }
+
+func TestAuthRepository_EdgeCases(t *testing.T) {
+	dsn := os.Getenv("TEST_DSN")
+	if dsn == "" {
+		t.Skip("TEST_DSN not set; skipping PostgreSQL integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	_, err = pool.Exec(ctx, `TRUNCATE TABLE refresh_tokens, users CASCADE`)
+	require.NoError(t, err)
+
+	repo := NewAuthRepository(pool)
+
+	// Seed one active user
+	var userID string
+	err = pool.QueryRow(ctx, `
+		INSERT INTO users (email, first_name, last_name, password, role, user_active)
+		VALUES ('edge@example.com', 'Edge', 'Case', 'hashed', 'user', TRUE)
+		RETURNING id
+	`).Scan(&userID)
+	require.NoError(t, err)
+
+	t.Run("GetUserByEmail returns error for unknown email", func(t *testing.T) {
+		_, err := repo.GetUserByEmail(ctx, "missing@example.com")
+		require.Error(t, err)
+	})
+
+	t.Run("StoreRefreshToken fails on nonexistent user_id", func(t *testing.T) {
+		err := repo.StoreRefreshToken(ctx, "nonexistent-user", "fam-err", "hash-err", time.Now().UTC().Add(time.Hour))
+		require.Error(t, err)
+	})
+
+	t.Run("RotateRefreshToken rejects unknown and expired tokens", func(t *testing.T) {
+		_, err := repo.RotateRefreshToken(ctx, "unknown-hash", "new-hash", time.Now().UTC().Add(time.Hour))
+		assert.ErrorIs(t, err, ErrInvalidRefreshToken)
+
+		require.NoError(t, repo.StoreRefreshToken(ctx, userID, "fam-exp", "expired-hash", time.Now().UTC().Add(-1*time.Minute)))
+		_, err = repo.RotateRefreshToken(ctx, "expired-hash", "new-hash-2", time.Now().UTC().Add(time.Hour))
+		assert.ErrorIs(t, err, ErrInvalidRefreshToken)
+	})
+
+	t.Run("RotateRefreshToken blocks inactive user and revokes old token", func(t *testing.T) {
+		require.NoError(t, repo.StoreRefreshToken(ctx, userID, "fam-inactive", "active-hash-1", time.Now().UTC().Add(time.Hour)))
+
+		_, err := pool.Exec(ctx, `UPDATE users SET user_active = FALSE WHERE id = $1`, userID)
+		require.NoError(t, err)
+
+		_, err = repo.RotateRefreshToken(ctx, "active-hash-1", "active-hash-2", time.Now().UTC().Add(time.Hour))
+		assert.ErrorIs(t, err, ErrUserInactive)
+
+		// Replaying active-hash-1 now triggers replay detection across the family
+		_, err = repo.RotateRefreshToken(ctx, "active-hash-1", "active-hash-3", time.Now().UTC().Add(time.Hour))
+		assert.ErrorIs(t, err, ErrTokenReuseDetected)
+	})
+}

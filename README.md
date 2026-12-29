@@ -1,6 +1,6 @@
 # RestApiWithPaginationV2
 
-A production-ready Go REST API featuring **cursor-based (keyset) pagination**, **JWT session authentication with atomic refresh-token rotation and replay detection**, **role-based access control (RBAC)**, **pragmatic consumer-side interfaces with 83.2% test coverage**, and **dual-mode Okta OIDC enterprise SSO**.
+A production-ready Go REST API featuring **cursor-based (keyset) pagination**, **JWT session authentication with atomic refresh-token rotation and replay detection**, **role-based access control (RBAC)**, **pragmatic consumer-side interfaces with 84.7% test coverage**, and **dual-mode Okta OIDC enterprise SSO**.
 
 Built with **Go (`net/http` + `chi/v5`)**, **PostgreSQL (`pgx/v5`)**, **`zerolog`**, and **Docker Compose**.
 
@@ -75,7 +75,7 @@ RestApiWithPaginationV2/
 │   │   └── user_test.go              # Cursor unit tests + PostgreSQL integration tests (guarded by TEST_DSN)
 │   └── repository/
 │       ├── auth_repository.go        # Concrete AuthRepository: GetUserByEmail, Store/Rotate/RevokeRefreshToken
-│       └── auth_repository_test.go   # PostgreSQL integration tests for token rotation & replay detection (guarded by TEST_DSN)
+│       └── auth_repository_test.go   # PostgreSQL integration tests for token rotation, edge cases & replay detection (guarded by TEST_DSN)
 ├── DatabaseQuery.sql                 # PostgreSQL schema (users with role CHECK constraint, refresh_tokens, indexes) & seed users
 ├── Dockerfile
 ├── Makefile                          # Automation targets (up, up_build, down, test_db_init, docker_test_db_init, test_unit, test)
@@ -151,7 +151,7 @@ Keep `TEST_DSN` pointing to an isolated `users_test` database—never your dev `
 | `make test_unit` | `go test -cover ./internal/...` | Runs fast unit tests across all packages without requiring PostgreSQL (`TEST_DSN` unset; integration tests skip cleanly). |
 | `make test_db_init` | `PGPASSWORD=postgres psql -U postgres -h localhost -c "CREATE DATABASE users_test;"` + `-f DatabaseQuery.sql` | One-time setup creating `users_test` and loading `DatabaseQuery.sql` on a local PostgreSQL installation (`localhost:5432`). |
 | `make docker_test_db_init` | `docker exec -i ... psql -U postgres -c "CREATE DATABASE users_test;"` + `< DatabaseQuery.sql` | One-time setup creating `users_test` and loading `DatabaseQuery.sql` inside the Docker `postgres:14.5` container. |
-| `make test` | `TEST_DSN="postgres://postgres:postgres@localhost:5432/users_test?sslmode=disable" go test -coverprofile=coverage.out ./internal/...` | Runs the complete unit + PostgreSQL integration test suite, prints total statement coverage (`83.2%+`), and removes `coverage.out`. |
+| `make test` | `TEST_DSN="postgres://postgres:postgres@localhost:5432/users_test?sslmode=disable" go test -coverprofile=coverage.out ./internal/...` | Runs the complete unit + PostgreSQL integration test suite, prints total statement coverage (`84.7%`), and removes `coverage.out`. |
 
 #### Step-by-Step Local Setup & Full Coverage Run
 1. **Initialize `users_test` once on local PostgreSQL:**
@@ -328,36 +328,37 @@ To keep this codebase simple and prevent mock soup, we explicitly avoid the foll
 
 1. **Concrete Repositories (`internal/models/user.go` & `internal/repository/auth_repository.go`):**
    * Both stay concrete structs taking `*pgxpool.Pool`.
-   * Because Go uses implicit interface satisfaction, `*models.UserRepository` automatically implements `handlers.UserStore` (and the JIT user sync interface), and `*repository.AuthRepository` automatically implements `handlers.AuthStore`.
+   * Because Go uses implicit interface satisfaction, `*models.UserRepository` automatically implements `handlers.UserStore` (and the JIT user sync interface `auth.UserSyncer`), and `*repository.AuthRepository` automatically implements `handlers.AuthStore`.
 2. **Minimal Consumer-Side Interfaces:**
    * **`internal/handlers/user_handler.go` (`UserStore`):** Defines the 4 methods `UserHandler` actually calls (`ListPaginated`, `Create`, `GetByID`, `Delete`).
    * **`internal/handlers/auth_handler.go` (`AuthStore`):** Defines the 4 methods `AuthHandler` calls (`GetUserByEmail`, `StoreRefreshToken`, `RotateRefreshToken`, `RevokeRefreshToken`).
    * **`internal/auth/middleware.go` (`TokenVerifier`):** Defines `ParseAccessToken(tokenStr string) (*AuthClaims, error)`, so `Authenticate(verifier TokenVerifier)` works seamlessly with `*TokenManager` (local HS256), `*OktaVerifier` (Okta RS256), and `*CompositeVerifier` (dual-mode).
+   * **`internal/auth/okta.go` (`UserSyncer`):** Defines `UpsertSSOUser(ctx context.Context, email, firstName, lastName, role string) (*models.User, error)` for JIT provisioning of Okta users.
 3. **Complete Unit & Integration Test Suites (1-to-1 File Convention):**
    * **`internal/auth/jwt_test.go`:** Unit tests for `NewTokenManager`, `GenerateAccessToken`, `ParseAccessToken` (including algorithm/secret checks), `GenerateRefreshToken`, `HashToken`, and `CheckPassword`.
    * **`internal/auth/middleware_test.go`:** Table-driven unit tests for `Authenticate`, `RequireRole`, `ClaimsFromContext`, and custom `TokenVerifier` fakes.
    * **`internal/auth/okta_test.go`:** Unit tests for Okta RS256 Access Token verification, `groups` claim role mapping, `CompositeVerifier` fallback, and JIT user sync hooks.
    * **`internal/handlers/user_handler_test.go`:** Table-driven unit tests using lightweight `fakeUserStore` function fields (covering pagination bounds, JSON validation, PostgreSQL `UniqueViolation`/`CheckViolation` mapping, `404`, and `500` errors).
    * **`internal/handlers/auth_handler_test.go`:** Table-driven unit tests using `fakeAuthStore` function fields (covering login success/inactive/wrong password, refresh rotation, `ErrTokenReuseDetected`, and logout).
-   * **`internal/config/config_test.go`:** Unit tests for environment loading, defaults, fallbacks, validation, and `.env` file parsing.
+   * **`internal/config/config_test.go`:** Unit tests for environment loading, defaults, fallbacks, validation, `.env` file parsing, and Okta configuration defaults/overrides.
    * **`internal/logger/logger_test.go` & `internal/middleware/logger_test.go`:** Unit tests for `zerolog` initialization and HTTP request audit logging.
-   * **`internal/models/user_test.go` & `internal/repository/auth_repository_test.go`:** **Both files execute real PostgreSQL integration tests** (guarded by `TEST_DSN` so `go test ./...` skips cleanly when Postgres isn't running, and runs full SQL verification when `TEST_DSN` is set). `user_test.go` also includes unit tests for `EncodeCursor` and `DecodeCursor`.
+   * **`internal/models/user_test.go` & `internal/repository/auth_repository_test.go`:** **Both files execute real PostgreSQL integration tests** (guarded by `TEST_DSN` so `go test ./...` skips cleanly when Postgres isn't running, and runs full SQL verification when `TEST_DSN` is set). `user_test.go` also includes unit tests for `EncodeCursor`, `DecodeCursor`, and `UpsertSSOUser` JIT provisioning, while `auth_repository_test.go` covers token rotation, edge cases, and replay detection.
 
-### Verified Statement Coverage (`83.2%` Baseline Before Okta)
+### Verified Statement Coverage (`84.7%` Overall)
 
-Running `make test` executes the combined unit and PostgreSQL integration test suite and achieves **83.2% total statement coverage**, exceeding the 80% target:
+Running `make test` executes the combined unit and PostgreSQL integration test suite and achieves **84.7% total statement coverage**, exceeding the 80% target across every tested package:
 
 | Package | Coverage | Test Type |
 | :--- | :--- | :--- |
 | `internal/config` | **100.0%** | Unit tests (`config_test.go`) |
 | `internal/logger` | **100.0%** | Unit tests (`logger_test.go`) |
 | `internal/middleware` | **100.0%** | Unit tests (`logger_test.go`) |
-| `internal/auth` | **96.6%** | Unit tests (`jwt_test.go`, `middleware_test.go`) |
+| `internal/auth` | **94.4%** | Unit tests (`jwt_test.go`, `middleware_test.go`, `okta_test.go`) |
 | `internal/handlers` | **87.2%** | Unit tests with function-field fakes (`user_handler_test.go`, `auth_handler_test.go`) |
-| `internal/models` | **86.8%** | Cursor unit tests + PostgreSQL integration tests (`user_test.go`) |
-| `internal/repository` | **79.1%** | PostgreSQL integration tests (`auth_repository_test.go`) |
+| `internal/models` | **85.4%** | Cursor unit tests + PostgreSQL integration tests (`user_test.go`) |
+| `internal/repository` | **82.2%** | PostgreSQL integration tests (`auth_repository_test.go`) |
 | `internal/database` | `0.0%` | Thin `pgxpool` driver configuration (verified via runtime & integration tests) |
-| **Total (`./internal/...`)** | **83.2%** | **Combined unit + integration statement coverage** |
+| **Total (`./internal/...`)** | **84.7%** | **Combined unit + integration statement coverage** |
 
 ---
 
@@ -401,7 +402,7 @@ In OAuth 2.0 and OpenID Connect (OIDC), APIs should validate **Access Tokens** (
 | Dimension | Okta Access Token (Chosen) | Okta ID Token |
 | :--- | :--- | :--- |
 | **Intended Purpose (OAuth 2.0 / OIDC)** | Designed specifically to authorize API requests (`Authorization: Bearer <token>`). | Designed for the frontend client application to read user profile details after login. |
-| **Audience (`aud`) Validation** | `aud` targets the backend resource server (e.g., `api://default` or `https://api.yourdomain.com`), preventing tokens issued for one app from being replayed against another API. | `aud` is the frontend `OKTA_CLIENT_ID`, which exposes the backend to confused-deputy risks if multiple apps share the same Okta organization. |
+| **Audience (`aud`) Validation** | `aud` targets the backend resource server (e.g., `api://default` or `https://api.example.com`), preventing tokens issued for one app from being replayed against another API. | `aud` is the frontend `OKTA_CLIENT_ID`, which exposes the backend to confused-deputy risks if multiple apps share the same Okta organization. |
 | **Custom Claims & Scopes** | Okta Custom Authorization Servers let you attach custom `groups` claims and OAuth scopes (`users:read`, `users:write`) directly to the access token. | Does not carry OAuth scopes; meant strictly for identity attributes. |
 | **Token Lifetime & Revocation** | Short-lived by default (e.g., 15–60 minutes), matching this project's existing 15-minute `AccessTokenTTL` security model. | Often tied to the frontend user session rather than fine-grained API access policies. |
 
@@ -427,7 +428,7 @@ In OAuth 2.0 and OpenID Connect (OIDC), APIs should validate **Access Tokens** (
 ### 10.4 Implementation Plan (Dual-Mode Auth + JIT User Sync)
 
 1. **Dependencies:**
-   * Install `github.com/coreos/go-oidc/v3` for OIDC discovery and automatic JWKS public-key caching/rotation.
+   * Installed `github.com/coreos/go-oidc/v3` for OIDC discovery and automatic JWKS public-key caching/rotation.
 2. **Environment Variables (`internal/config/config.go` & `.env`):**
    * `OKTA_ISSUER`: Optional OIDC issuer URL (e.g., `https://<domain>.okta.com/oauth2/default`). When empty, the API runs purely with local HS256 JWTs.
    * `OKTA_AUDIENCE`: Expected `aud` claim on Okta Access Tokens (defaults to `api://default`).

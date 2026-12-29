@@ -168,3 +168,29 @@ func TestLoad_DefaultsAndOverrides(t *testing.T) {
 	})
 
 }
+
+func TestLoad_OktaConfigDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("DSN", "postgres://postgres:postgres@localhost:5432/users?sslmode=disable")
+	t.Setenv("JWT_SECRET", "a9f3e7c2b1d8406e5f2a9c8d7b6e1f043a2c9d8e7f6b5a4c3d2e1f0987654321")
+	t.Setenv("OKTA_ISSUER", "https://okta.com")
+	t.Setenv("OKTA_AUDIENCE", "")
+	t.Setenv("OKTA_ADMIN_GROUP", "")
+	t.Setenv("OKTA_VIEWER_GROUP", "")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "https://okta.com", cfg.Okta.Issuer)
+	assert.Equal(t, "api://default", cfg.Okta.Audience)
+	assert.Equal(t, "app-admins", cfg.Okta.AdminGroup)
+	assert.Equal(t, "app-viewers", cfg.Okta.ViewerGroup)
+
+	t.Setenv("OKTA_AUDIENCE", "https://example.com")
+	t.Setenv("OKTA_ADMIN_GROUP", "custom-admins")
+	t.Setenv("OKTA_VIEWER_GROUP", "custom-viewers")
+
+	cfg, err = Load()
+	require.NoError(t, err)
+	assert.Equal(t, "https://example.com", cfg.Okta.Audience)
+	assert.Equal(t, "custom-admins", cfg.Okta.AdminGroup)
+	assert.Equal(t, "custom-viewers", cfg.Okta.ViewerGroup)
+}

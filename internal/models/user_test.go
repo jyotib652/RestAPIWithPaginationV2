@@ -134,3 +134,39 @@ func TestUserRepository_Integration(t *testing.T) {
 		assert.ErrorIs(t, err, ErrInvalidCursor)
 	})
 }
+
+func TestUserRepository_UpsertSSOUser(t *testing.T) {
+	pool := setupModelsTestDB(t)
+	repo := NewUserRepository(pool)
+	ctx := context.Background()
+
+	// 1. First SSO login creates user with fallback names and non-loginable password sentinel
+	created, err := repo.UpsertSSOUser(ctx, "Jane.SSO@Example.com", "", "", "viewer")
+	require.NoError(t, err)
+	assert.NotEmpty(t, created.ID)
+	assert.Equal(t, "jane.sso@example.com", created.Email)
+	assert.Equal(t, "jane.sso", created.FirstName)
+	assert.Equal(t, "SSO", created.LastName)
+	assert.Equal(t, "viewer", created.Role)
+	assert.True(t, created.UserActive)
+
+	// Verify password sentinel cannot pass bcrypt verification
+	var storedHash string
+	err = pool.QueryRow(ctx, `SELECT password FROM users WHERE id = $1`, created.ID).Scan(&storedHash)
+	require.NoError(t, err)
+	assert.Equal(t, ssoManagedPasswordSentinel, storedHash)
+	assert.Error(t, bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(ssoManagedPasswordSentinel)))
+
+	// 2. Subsequent SSO login updates role while keeping the same PostgreSQL ID
+	updated, err := repo.UpsertSSOUser(ctx, "jane.sso@example.com", "Jane", "Doe", "admin")
+	require.NoError(t, err)
+	assert.Equal(t, created.ID, updated.ID)
+	assert.Equal(t, "admin", updated.Role)
+
+	// 3. Deactivating the user in PostgreSQL blocks subsequent SSO requests
+	_, err = pool.Exec(ctx, `UPDATE users SET user_active = FALSE WHERE id = $1`, created.ID)
+	require.NoError(t, err)
+
+	_, err = repo.UpsertSSOUser(ctx, "jane.sso@example.com", "Jane", "Doe", "admin")
+	assert.ErrorIs(t, err, ErrSSOUserInactive)
+}
