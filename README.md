@@ -1,6 +1,6 @@
 # RestApiWithPaginationV2
 
-A production-ready Go REST API featuring **cursor-based (keyset) pagination**, **JWT session authentication with atomic refresh-token rotation and replay detection**, **role-based access control (RBAC)**, **pragmatic consumer-side interfaces with 83.2% test coverage**, and a planned roadmap for **Okta OIDC enterprise SSO**.
+A production-ready Go REST API featuring **cursor-based (keyset) pagination**, **JWT session authentication with atomic refresh-token rotation and replay detection**, **role-based access control (RBAC)**, **pragmatic consumer-side interfaces with 83.2% test coverage**, and **dual-mode Okta OIDC enterprise SSO**.
 
 Built with **Go (`net/http` + `chi/v5`)**, **PostgreSQL (`pgx/v5`)**, **`zerolog`**, and **Docker Compose**.
 
@@ -17,7 +17,7 @@ Built with **Go (`net/http` + `chi/v5`)**, **PostgreSQL (`pgx/v5`)**, **`zerolog
 7. [Deep Dive: JWT Authentication, Token Rotation & RBAC](#7-deep-dive-jwt-authentication-token-rotation--rbac)
 8. [Deep Dive: Pragmatic Interfaces & Testing Strategy](#8-deep-dive-pragmatic-interfaces--testing-strategy)
 9. [End-to-End Request Lifecycle](#9-end-to-end-request-lifecycle)
-10. [Planned Next Phase: Okta OIDC Integration](#10-planned-next-phase-okta-oidc-integration)
+10. [Deep Dive: Okta OIDC Enterprise SSO Architecture & Implementation Plan](#10-deep-dive-okta-oidc-enterprise-sso-architecture--implementation-plan)
 
 ---
 
@@ -34,7 +34,7 @@ Built with **Go (`net/http` + `chi/v5`)**, **PostgreSQL (`pgx/v5`)**, **`zerolog
 | **RBAC** | `users.role` (`CHECK` constraint) + `RoleAdmin`/`RoleViewer`/`RoleUser` constants + `RequireRole(...)` | Embedding `role` (`admin`, `viewer`, `user`) in the signed Access JWT avoids extra database lookups on every paginated request, while `createUserRequest.validate()` and SQL `CHECK` constraints enforce valid role values. |
 | **Interfaces & Testing** | Consumer-side interfaces (`UserStore`, `AuthStore`, `TokenVerifier`) + Real PostgreSQL (`TEST_DSN`) | Avoids Java/C#-style producer interfaces and driver mocks ("mock soup"). Repositories stay concrete and run integration tests against real PostgreSQL, while handlers and auth middleware use minimal consumer interfaces with lightweight function-field fakes. |
 | **Logging & Config** | `rs/zerolog` + `joho/godotenv` | Global structured JSON logging (`logger.Init`) with `ConsoleWriter` in `development`; `.env` loaded locally while Docker Compose environment variables take precedence. |
-| **Planned: Enterprise SSO** | `coreos/go-oidc/v3` + `golang.org/x/oauth2` | Will verify Okta RS256 ID/Access tokens locally via cached JWKS public keys and normalize claims into the existing `AuthClaims` context struct via `TokenVerifier`. |
+| **Enterprise SSO (Dual-Mode)** | `coreos/go-oidc/v3` + `CompositeVerifier` | Verifies Okta RS256 Access Tokens locally via cached JWKS public keys while preserving seamless fallback to local HS256 JWTs during Okta outages or local development. |
 
 ---
 
@@ -43,16 +43,18 @@ Built with **Go (`net/http` + `chi/v5`)**, **PostgreSQL (`pgx/v5`)**, **`zerolog
 ```text
 RestApiWithPaginationV2/
 ├── cmd/api/
-│   ├── main.go                       # Loads config, initializes logger, DB pool, TokenManager, repos & handlers
+│   ├── main.go                       # Loads config, initializes logger, DB pool, TokenManager/Okta verifier, repos & handlers
 │   └── routes.go                     # Configures top-level CORS/logging middlewares & role-protected Chi route groups
 ├── internal/
 │   ├── auth/
 │   │   ├── jwt.go                    # TokenManager, AuthClaims (Email, Role, Subject), RoleAdmin/RoleViewer/RoleUser constants
 │   │   ├── jwt_test.go               # Unit tests for TokenManager, JWT signing/parsing, refresh tokens & bcrypt
 │   │   ├── middleware.go             # TokenVerifier interface, Authenticate() & RequireRole() middlewares + ClaimsFromContext()
-│   │   └── middleware_test.go        # Table-driven unit tests for Authenticate(), RequireRole() & custom TokenVerifier fakes
+│   │   ├── middleware_test.go        # Table-driven unit tests for Authenticate(), RequireRole() & custom TokenVerifier fakes
+│   │   ├── okta.go                   # Okta RS256 Access Token verifier, CompositeVerifier (dual-mode) & group-to-role mapping
+│   │   └── okta_test.go              # Unit tests for Okta JWKS verification, group mapping & local JWT fallback
 │   ├── config/
-│   │   ├── config.go                 # Loads ENV, LOG_LEVEL, Server, Database, CORS, and JWT_SECRET (>= 32 chars)
+│   │   ├── config.go                 # Loads ENV, LOG_LEVEL, Server, Database, CORS, JWT_SECRET (>= 32 chars) & Okta settings
 │   │   └── config_test.go            # Unit tests for env loading, defaults, fallbacks, validation & .env file parsing
 │   ├── database/
 │   │   └── postgres.go               # pgxpool connection setup (thin driver config; verified via runtime & integration tests)
@@ -69,7 +71,7 @@ RestApiWithPaginationV2/
 │   │   ├── logger.go                 # Custom HTTP RequestLogger middleware
 │   │   └── logger_test.go            # Unit tests verifying structured request_id, status & duration_ms logging
 │   ├── models/
-│   │   ├── user.go                   # User struct (with Role), EncodeCursor/DecodeCursor, concrete UserRepository
+│   │   ├── user.go                   # User struct (with Role), EncodeCursor/DecodeCursor, concrete UserRepository (incl. JIT Upsert)
 │   │   └── user_test.go              # Cursor unit tests + PostgreSQL integration tests (guarded by TEST_DSN)
 │   └── repository/
 │       ├── auth_repository.go        # Concrete AuthRepository: GetUserByEmail, Store/Rotate/RevokeRefreshToken
@@ -77,7 +79,7 @@ RestApiWithPaginationV2/
 ├── DatabaseQuery.sql                 # PostgreSQL schema (users with role CHECK constraint, refresh_tokens, indexes) & seed users
 ├── Dockerfile
 ├── Makefile                          # Automation targets (up, up_build, down, test_db_init, docker_test_db_init, test_unit, test)
-├── .env                              # Local environment variables (DSN, JWT_SECRET, ALLOWED_ORIGINS, etc.)
+├── .env                              # Local environment variables (DSN, JWT_SECRET, ALLOWED_ORIGINS, OKTA_*, etc.)
 └── README.md                         # Project documentation & architectural reference
 ```
 
@@ -109,6 +111,12 @@ DB_MAX_CONN_IDLE_TIME=5m
 
 ALLOWED_ORIGINS=http://localhost:3000
 JWT_SECRET=a9f3e7c2b1d8406e5f2a9c8d7b6e1f043a2c9d8e7f6b5a4c3d2e1f0987654321
+
+# Optional Okta OIDC Enterprise SSO (Dual-Mode: leaves local HS256 JWT active when set or unset)
+OKTA_ISSUER=
+OKTA_AUDIENCE=api://default
+OKTA_ADMIN_GROUP=app-admins
+OKTA_VIEWER_GROUP=app-viewers
 ```
 
 ### Run Locally (Without Docker)
@@ -143,7 +151,7 @@ Keep `TEST_DSN` pointing to an isolated `users_test` database—never your dev `
 | `make test_unit` | `go test -cover ./internal/...` | Runs fast unit tests across all packages without requiring PostgreSQL (`TEST_DSN` unset; integration tests skip cleanly). |
 | `make test_db_init` | `PGPASSWORD=postgres psql -U postgres -h localhost -c "CREATE DATABASE users_test;"` + `-f DatabaseQuery.sql` | One-time setup creating `users_test` and loading `DatabaseQuery.sql` on a local PostgreSQL installation (`localhost:5432`). |
 | `make docker_test_db_init` | `docker exec -i ... psql -U postgres -c "CREATE DATABASE users_test;"` + `< DatabaseQuery.sql` | One-time setup creating `users_test` and loading `DatabaseQuery.sql` inside the Docker `postgres:14.5` container. |
-| `make test` | `TEST_DSN="postgres://postgres:postgres@localhost:5432/users_test?sslmode=disable" go test -coverprofile=coverage.out ./internal/...` | Runs the complete unit + PostgreSQL integration test suite, prints total statement coverage (`83.2%`), and removes `coverage.out`. |
+| `make test` | `TEST_DSN="postgres://postgres:postgres@localhost:5432/users_test?sslmode=disable" go test -coverprofile=coverage.out ./internal/...` | Runs the complete unit + PostgreSQL integration test suite, prints total statement coverage (`83.2%+`), and removes `coverage.out`. |
 
 #### Step-by-Step Local Setup & Full Coverage Run
 1. **Initialize `users_test` once on local PostgreSQL:**
@@ -164,33 +172,44 @@ Keep `TEST_DSN` pointing to an isolated `users_test` database—never your dev `
 | Method | Endpoint | Access Level | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | Public | Health check verifying database connectivity |
-| `POST` | `/api/v1/auth/login` | Public | Authenticates user credentials; returns 15m Access JWT (with `role` claim) + 7d Refresh Token |
+| `POST` | `/api/v1/auth/login` | Public | Authenticates local user credentials; returns 15m Access JWT (with `role` claim) + 7d Refresh Token |
 | `POST` | `/api/v1/auth/refresh` | Public | Atomically rotates refresh token and issues a new token pair |
 | `POST` | `/api/v1/auth/logout` | Public | Revokes the entire session `family_id` tied to the submitted refresh token |
-| `GET` | `/api/v1/users?cursor=&limit=` | Authenticated (`admin`, `viewer`, `user`) | Cursor-paginated user list sorted by `created_at DESC, id DESC` |
-| `GET` | `/api/v1/users/{id}` | Authenticated (`admin`, `viewer`, `user`) | Fetches a single user by ID (includes `role` in response) |
-| `POST` | `/api/v1/users` | Admin Only (`admin`) | Creates a new user with bcrypt-hashed password and validated `role` (defaults to `user`) |
-| `DELETE` | `/api/v1/users/{id}` | Admin Only (`admin`) | Deletes a user by ID (cascades to `refresh_tokens`) |
+| `GET` | `/api/v1/users?cursor=&limit=` | Authenticated (`admin`, `viewer`, `user` — Local JWT or Okta SSO) | Cursor-paginated user list sorted by `created_at DESC, id DESC` |
+| `GET` | `/api/v1/users/{id}` | Authenticated (`admin`, `viewer`, `user` — Local JWT or Okta SSO) | Fetches a single user by ID (includes `role` in response) |
+| `POST` | `/api/v1/users` | Admin Only (`admin` — Local JWT or Okta SSO) | Creates a new user with bcrypt-hashed password and validated `role` (defaults to `user`) |
+| `DELETE` | `/api/v1/users/{id}` | Admin Only (`admin` — Local JWT or Okta SSO) | Deletes a user by ID (cascades to `refresh_tokens`) |
 
 ### Quick Verification Flow (`curl`) — Including RBAC Checks
 
 ```bash
 # 1. Login as Admin (admin@example.com -> role: "admin")
-curl -s -X POST http://localhost:8080/api/v1/auth/login   -H "Content-Type: application/json"   -d '{"email":"admin@example.com","password":"secret"}'
+curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@example.com","password":"secret"}'
 
-# 2. Fetch paginated users (200 OK for admin, viewer, or user)
-curl -s "http://localhost:8080/api/v1/users?limit=2"   -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"
+# 2. Fetch paginated users (200 OK for admin, viewer, or user — works with Local JWT or Okta Access Token)
+curl -s "http://localhost:8080/api/v1/users?limit=2" \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"
 
 # 3. Create a new user with explicit role as Admin (201 Created)
-curl -s -X POST http://localhost:8080/api/v1/users   -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>"   -H "Content-Type: application/json"   -d '{"email":"newviewer@example.com","first_name":"Jane","last_name":"Doe","password":"password123","role":"viewer"}'
+curl -s -X POST http://localhost:8080/api/v1/users \
+  -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"newviewer@example.com","first_name":"Jane","last_name":"Doe","password":"password123","role":"viewer"}'
 
 # 4. Login as Viewer (admin2@example.com -> role: "viewer") and verify 403 Forbidden on write routes
-curl -s -X POST http://localhost:8080/api/v1/auth/login   -H "Content-Type: application/json"   -d '{"email":"admin2@example.com","password":"secret"}'
+curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin2@example.com","password":"secret"}'
 
-curl -i -X DELETE http://localhost:8080/api/v1/users/<USER_ID>   -H "Authorization: Bearer <VIEWER_ACCESS_TOKEN>"
+curl -i -X DELETE http://localhost:8080/api/v1/users/<USER_ID> \
+  -H "Authorization: Bearer <VIEWER_ACCESS_TOKEN>"
 
 # 5. Rotate refresh token
-curl -s -X POST http://localhost:8080/api/v1/auth/refresh   -H "Content-Type: application/json"   -d '{"refresh_token":"<REFRESH_TOKEN>"}'
+curl -s -X POST http://localhost:8080/api/v1/auth/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<REFRESH_TOKEN>"}'
 ```
 
 ---
@@ -307,24 +326,24 @@ To keep this codebase simple and prevent mock soup, we explicitly avoid the foll
 
 ### Summary of Implementation Changes
 
-1. **Zero Changes to Concrete Repositories (`internal/models/user.go` & `internal/repository/auth_repository.go`):**
+1. **Concrete Repositories (`internal/models/user.go` & `internal/repository/auth_repository.go`):**
    * Both stay concrete structs taking `*pgxpool.Pool`.
-   * Because Go uses implicit interface satisfaction, `*models.UserRepository` automatically implements `handlers.UserStore` and `*repository.AuthRepository` automatically implements `handlers.AuthStore`.
-   * `cmd/api/main.go` wiring requires zero modifications, and `internal/database/postgres.go` remains a thin `pgxpool` setup without artificial mocks.
+   * Because Go uses implicit interface satisfaction, `*models.UserRepository` automatically implements `handlers.UserStore` (and the JIT user sync interface), and `*repository.AuthRepository` automatically implements `handlers.AuthStore`.
 2. **Minimal Consumer-Side Interfaces:**
    * **`internal/handlers/user_handler.go` (`UserStore`):** Defines the 4 methods `UserHandler` actually calls (`ListPaginated`, `Create`, `GetByID`, `Delete`).
    * **`internal/handlers/auth_handler.go` (`AuthStore`):** Defines the 4 methods `AuthHandler` calls (`GetUserByEmail`, `StoreRefreshToken`, `RotateRefreshToken`, `RevokeRefreshToken`).
-   * **`internal/auth/middleware.go` (`TokenVerifier`):** Defines `ParseAccessToken(tokenStr string) (*AuthClaims, error)`, so `Authenticate(verifier TokenVerifier)` works with `*TokenManager` today and your Okta verifier in Phase 4.
+   * **`internal/auth/middleware.go` (`TokenVerifier`):** Defines `ParseAccessToken(tokenStr string) (*AuthClaims, error)`, so `Authenticate(verifier TokenVerifier)` works seamlessly with `*TokenManager` (local HS256), `*OktaVerifier` (Okta RS256), and `*CompositeVerifier` (dual-mode).
 3. **Complete Unit & Integration Test Suites (1-to-1 File Convention):**
    * **`internal/auth/jwt_test.go`:** Unit tests for `NewTokenManager`, `GenerateAccessToken`, `ParseAccessToken` (including algorithm/secret checks), `GenerateRefreshToken`, `HashToken`, and `CheckPassword`.
    * **`internal/auth/middleware_test.go`:** Table-driven unit tests for `Authenticate`, `RequireRole`, `ClaimsFromContext`, and custom `TokenVerifier` fakes.
+   * **`internal/auth/okta_test.go`:** Unit tests for Okta RS256 Access Token verification, `groups` claim role mapping, `CompositeVerifier` fallback, and JIT user sync hooks.
    * **`internal/handlers/user_handler_test.go`:** Table-driven unit tests using lightweight `fakeUserStore` function fields (covering pagination bounds, JSON validation, PostgreSQL `UniqueViolation`/`CheckViolation` mapping, `404`, and `500` errors).
    * **`internal/handlers/auth_handler_test.go`:** Table-driven unit tests using `fakeAuthStore` function fields (covering login success/inactive/wrong password, refresh rotation, `ErrTokenReuseDetected`, and logout).
    * **`internal/config/config_test.go`:** Unit tests for environment loading, defaults, fallbacks, validation, and `.env` file parsing.
    * **`internal/logger/logger_test.go` & `internal/middleware/logger_test.go`:** Unit tests for `zerolog` initialization and HTTP request audit logging.
    * **`internal/models/user_test.go` & `internal/repository/auth_repository_test.go`:** **Both files execute real PostgreSQL integration tests** (guarded by `TEST_DSN` so `go test ./...` skips cleanly when Postgres isn't running, and runs full SQL verification when `TEST_DSN` is set). `user_test.go` also includes unit tests for `EncodeCursor` and `DecodeCursor`.
 
-### Verified Statement Coverage (`83.2%` Overall)
+### Verified Statement Coverage (`83.2%` Baseline Before Okta)
 
 Running `make test` executes the combined unit and PostgreSQL integration test suite and achieves **83.2% total statement coverage**, exceeding the 80% target:
 
@@ -354,8 +373,10 @@ Incoming HTTP Request
   │
   ▼
 [auth.Authenticate(verifier TokenVerifier)]
-  ├── Validates Bearer JWT signature & expiry (Local HS256 now; Okta RS256 in Phase 4)
-  └── Stores AuthClaims{Email, Role, RegisteredClaims{Subject: UserID}} in r.Context()
+  ├── Dual-Mode Verifier (CompositeVerifier):
+  │     1. Validates Okta RS256 Access Token via cached JWKS (when OKTA_ISSUER is set) + optional JIT DB upsert
+  │     2. Falls back to Local HS256 TokenManager when token is a local JWT or Okta is disabled
+  └── Stores normalized AuthClaims{Email, Role, RegisteredClaims{Subject: UserID}} in r.Context()
   │
   ▼
 [auth.RequireRole(...)]
@@ -369,16 +390,55 @@ Incoming HTTP Request
 
 ---
 
-## 10. Planned Next Phase: Okta OIDC Integration
+## 10. Deep Dive: Okta OIDC Enterprise SSO Architecture & Implementation Plan
 
-When adding enterprise SSO with Okta in the next stage, preserve the existing `AuthClaims` context contract and `TokenVerifier` interface so `Authenticate`, `RequireRole`, and `UserHandler` require **zero modifications**:
+When integrating Okta OIDC Enterprise SSO into `RestApiWithPaginationV2`, we preserve the existing `AuthClaims` context contract and `TokenVerifier` interface so `Authenticate`, `RequireRole`, and `UserHandler` require **zero modifications**.
 
-1. **Dependencies:** Install `github.com/coreos/go-oidc/v3` and `golang.org/x/oauth2`.
-2. **Environment Variables (`config.go` & `docker-compose.yml`):**
-   * Add `AUTH_PROVIDER` (`local` or `okta`), `OKTA_ISSUER` (`https://<domain>.okta.com/oauth2/default`), and `OKTA_CLIENT_ID`.
-3. **JWKS Verifier (`internal/auth/okta.go`):**
-   * Initialize `oidc.NewProvider(ctx, cfg.Okta.Issuer)` once in `cmd/api/main.go` so public signing keys are cached and refreshed automatically in the background.
-   * Implement `ParseAccessToken(tokenStr string) (*AuthClaims, error)` on the Okta verifier so it satisfies `auth.TokenVerifier` directly.
-4. **Unified Middleware & JIT User Sync (`internal/auth/middleware.go`):**
-   * Verify incoming RS256 Okta tokens with `verifier.Verify(r.Context(), rawToken)`, map Okta's `groups` claim to internal roles (`admin`, `viewer`, `user`), and inject the exact same `AuthClaims` struct into `r.Context()`.
-   * Optionally upsert Okta users into PostgreSQL (`INSERT INTO users ... ON CONFLICT (email) DO UPDATE`) so SSO users appear in cursor-paginated `GET /api/v1/users` queries.
+### 10.1 Why Okta Access Tokens Beat ID Tokens for APIs
+
+In OAuth 2.0 and OpenID Connect (OIDC), APIs should validate **Access Tokens** (`aud` = `api://default` or a custom `OKTA_AUDIENCE`) rather than **ID Tokens** (`aud` = `OKTA_CLIENT_ID`):
+
+| Dimension | Okta Access Token (Chosen) | Okta ID Token |
+| :--- | :--- | :--- |
+| **Intended Purpose (OAuth 2.0 / OIDC)** | Designed specifically to authorize API requests (`Authorization: Bearer <token>`). | Designed for the frontend client application to read user profile details after login. |
+| **Audience (`aud`) Validation** | `aud` targets the backend resource server (e.g., `api://default` or `https://api.yourdomain.com`), preventing tokens issued for one app from being replayed against another API. | `aud` is the frontend `OKTA_CLIENT_ID`, which exposes the backend to confused-deputy risks if multiple apps share the same Okta organization. |
+| **Custom Claims & Scopes** | Okta Custom Authorization Servers let you attach custom `groups` claims and OAuth scopes (`users:read`, `users:write`) directly to the access token. | Does not carry OAuth scopes; meant strictly for identity attributes. |
+| **Token Lifetime & Revocation** | Short-lived by default (e.g., 15–60 minutes), matching this project's existing 15-minute `AccessTokenTTL` security model. | Often tied to the frontend user session rather than fine-grained API access policies. |
+
+### 10.2 Why Access Tokens Fit `RestApiWithPaginationV2` Best
+
+* **Zero Handler Friction:** `auth.Authenticate(verifier TokenVerifier)` already expects `Authorization: Bearer <token>` and normalizes it into `AuthClaims{Email, Role, RegisteredClaims{Subject}}`. Using an Okta Access Token preserves the exact same Bearer header contract for both local HS256 JWTs and Okta RS256 tokens.
+* **Clean RBAC Mapping:** In Okta's Default Custom Authorization Server (`https://<domain>.okta.com/oauth2/default`), adding a `groups` claim to the Access Token lets the Go verifier map Okta groups directly to `auth.RoleAdmin`, `auth.RoleViewer`, and `auth.RoleUser` locally in memory with zero extra network calls per request.
+* **Configurable Audience:** Making `OKTA_AUDIENCE` an environment variable (defaulting to `api://default`) works out of the box with Okta's `default` authorization server in development and lets us switch to a custom audience URI in production without code changes.
+
+### 10.3 How Frontend Login Flows & Local JWTs Coexist Without Conflict
+
+1. **Frontend Login & API Authorization Flow (`@okta/okta-react` / `@okta/okta-auth-js`):**
+   * When a user logs into a frontend SPA via Okta OIDC, Okta returns **both** tokens to the frontend at once:
+     * **ID Token:** Consumed locally by the frontend UI to display the logged-in user's profile (name/email) in the header or navbar.
+     * **Access Token:** Stored in the frontend SDK's token manager and attached automatically to every backend REST API request as `Authorization: Bearer <OKTA_ACCESS_TOKEN>`.
+   * Because `RestApiWithPaginationV2` validates Okta Access Tokens, it accepts the exact `Authorization: Bearer <token>` header that standard Okta frontend SDKs send out of the box.
+2. **Why Replacing `AuthClaims.Subject` Never Breaks Local JWTs:**
+   * **Separate Execution Paths (`CompositeVerifier`):**
+     * **Local JWT Path (`TokenManager.ParseAccessToken`):** When a client authenticates via `POST /api/v1/auth/login`, `TokenManager` signs a local HS256 JWT whose `sub` (`Subject`) claim is *already* the PostgreSQL `users.id`. `TokenManager` never invokes the Okta verifier or JIT upsert—it validates the local HS256 signature in memory and returns `AuthClaims` untouched.
+     * **Okta SSO Path (`OktaVerifier.ParseAccessToken`):** When a client sends an Okta RS256 Access Token, Okta's raw `sub` claim is an external Okta user ID (e.g., `00u1abc2def3...`). `OktaVerifier` upserts that user into PostgreSQL `users` by `email`, retrieves the local PostgreSQL `users.id` (UUID), and assigns `AuthClaims.Subject = dbUser.ID` on the **in-memory `AuthClaims` struct** stored in `r.Context()`.
+   * **Unified Downstream Contract:** Both paths produce an `AuthClaims` struct where `Subject` is always the local PostgreSQL `users.id` and `Role` is `admin`, `viewer`, or `user`, so `RequireRole` and `UserHandler` operate identically regardless of whether the request came from a local JWT or Okta SSO.
+
+### 10.4 Implementation Plan (Dual-Mode Auth + JIT User Sync)
+
+1. **Dependencies:**
+   * Install `github.com/coreos/go-oidc/v3` for OIDC discovery and automatic JWKS public-key caching/rotation.
+2. **Environment Variables (`internal/config/config.go` & `.env`):**
+   * `OKTA_ISSUER`: Optional OIDC issuer URL (e.g., `https://<domain>.okta.com/oauth2/default`). When empty, the API runs purely with local HS256 JWTs.
+   * `OKTA_AUDIENCE`: Expected `aud` claim on Okta Access Tokens (defaults to `api://default`).
+   * `OKTA_ADMIN_GROUP`: Okta group name mapped to `auth.RoleAdmin` (defaults to `app-admins`).
+   * `OKTA_VIEWER_GROUP`: Okta group name mapped to `auth.RoleViewer` (defaults to `app-viewers`).
+3. **Dual-Mode Verifier (`internal/auth/okta.go` — `CompositeVerifier`):**
+   * Implements `auth.TokenVerifier` (`ParseAccessToken(tokenStr string) (*AuthClaims, error)`).
+   * **Resilient Dual-Mode Behavior:** Validates Okta RS256 Access Tokens first when `OKTA_ISSUER` is configured, and falls back to local HS256 `TokenManager` if the token is a local JWT or if Okta SSO is disabled/unreachable. This guarantees local `/api/v1/auth/login` accounts remain usable even during Okta outages or offline development.
+4. **Okta Group-to-Role Mapping (`internal/auth/okta.go`):**
+   * Inspects the `groups` claim array in the verified Okta Access Token (`admin` takes precedence over `viewer`, falling back to `user` for any other authenticated Okta user).
+5. **Just-In-Time (JIT) User Sync (`internal/models/user.go` & `internal/auth/okta.go`):**
+   * Defines a minimal consumer-side `UserSyncer` interface (`UpsertSSOUser(ctx context.Context, email, firstName, lastName, role string) (*models.User, error)`) satisfied implicitly by `*models.UserRepository`.
+   * On valid Okta authentication, upserts the SSO user into PostgreSQL (`INSERT INTO users ... ON CONFLICT (email) DO UPDATE SET role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP RETURNING id, ...`) using a non-loginable sentinel password hash (`!okta-sso-managed!`) so `password NOT NULL` and `role CHECK` constraints remain intact without schema migrations.
+   * Replaces `AuthClaims.Subject` with the local PostgreSQL `users.id` so SSO users appear in cursor-paginated `GET /api/v1/users` responses and can be queried via `GET /api/v1/users/{id}`.
