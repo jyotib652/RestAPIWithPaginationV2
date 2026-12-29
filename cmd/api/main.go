@@ -116,8 +116,73 @@ import (
 // 		log.Error().Err(err).Msg("forced shutdown")
 // 	}
 // }
+// ###########################################################################################################################
 
 // New codes after introducing JWT Token and RBAC
+
+// func main() {
+// 	cfg, err := config.Load()
+// 	if err != nil {
+// 		logger.Init("production", "info")
+// 		log.Fatal().Err(err).Msg("configuration error")
+// 	}
+
+// 	logger.Init(cfg.Env, cfg.LogLevel)
+
+// 	tokenManager, err := auth.NewTokenManager(cfg.JWT.Secret) // Adjust to cfg.JWTSecret if flat in config.Config
+// 	if err != nil {
+// 		log.Fatal().Err(err).Msg("jwt configuration error")
+// 	}
+
+// 	dbPool, err := database.NewPostgresPool(cfg.Database)
+// 	if err != nil {
+// 		log.Fatal().Err(err).Msg("database connection error")
+// 	}
+// 	defer dbPool.Close()
+
+// 	// Repositories
+// 	userRepo := models.NewUserRepository(dbPool)
+// 	authRepo := repository.NewAuthRepository(dbPool)
+
+// 	// Handlers
+// 	healthHandler := handlers.NewHealthHandler(dbPool)
+// 	authHandler := handlers.NewAuthHandler(authRepo, tokenManager)
+// 	userHandler := handlers.NewUserHandler(userRepo)
+
+// 	srv := &http.Server{
+// 		Addr:         ":" + cfg.Server.Port,
+// 		Handler:      NewRouter(cfg.CORS, tokenManager, healthHandler, authHandler, userHandler),
+// 		ReadTimeout:  cfg.Server.ReadTimeout,
+// 		WriteTimeout: cfg.Server.WriteTimeout,
+// 		IdleTimeout:  cfg.Server.IdleTimeout,
+// 	}
+
+// 	go func() {
+// 		log.Info().Str("env", cfg.Env).Str("port", cfg.Server.Port).Msg("starting HTTP server")
+// 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+// 			log.Fatal().Err(err).Msg("server failed")
+// 		}
+// 	}()
+
+// 	quit := make(chan os.Signal, 1)
+// 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+// 	<-quit
+
+// 	log.Info().Msg("shutting down server...")
+// 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+// 	defer cancel()
+
+// 	if err := srv.Shutdown(ctx); err != nil {
+// 		log.Error().Err(err).Msg("forced shutdown")
+// 	}
+// }
+
+// #####################################################################################################################################
+// New codes after introducing Okta/OIDc authorization
+
+// Notice how main.go handles Okta initialization gracefully:
+// • If OKTA_ISSUER is empty, it runs purely with local HS256 JWTs.
+// • If OKTA_ISSUER is set but Okta is temporarily unreachable at startup, it logs a warning and still starts up using TokenManager so your API remains available.
 
 func main() {
 	cfg, err := config.Load()
@@ -128,7 +193,7 @@ func main() {
 
 	logger.Init(cfg.Env, cfg.LogLevel)
 
-	tokenManager, err := auth.NewTokenManager(cfg.JWT.Secret) // Adjust to cfg.JWTSecret if flat in config.Config
+	tokenManager, err := auth.NewTokenManager(cfg.JWT.Secret)
 	if err != nil {
 		log.Fatal().Err(err).Msg("jwt configuration error")
 	}
@@ -143,6 +208,28 @@ func main() {
 	userRepo := models.NewUserRepository(dbPool)
 	authRepo := repository.NewAuthRepository(dbPool)
 
+	// Dual-Mode TokenVerifier: Okta RS256 Access Tokens + Local HS256 JWT fallback
+	var oktaVerifier auth.TokenVerifier
+	if cfg.Okta.Issuer != "" {
+		oidcCtx, oidcCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ov, err := auth.NewOktaVerifier(oidcCtx, cfg.Okta, userRepo)
+		oidcCancel()
+		if err != nil {
+			log.Warn().
+				Err(err).
+				Str("okta_issuer", cfg.Okta.Issuer).
+				Msg("okta oidc initialization failed; continuing with local JWT authentication only")
+		} else {
+			oktaVerifier = ov
+			log.Info().
+				Str("okta_issuer", cfg.Okta.Issuer).
+				Str("okta_audience", cfg.Okta.Audience).
+				Msg("okta oidc enterprise SSO enabled (dual-mode with local JWT fallback)")
+		}
+	}
+
+	verifier := auth.NewCompositeVerifier(oktaVerifier, tokenManager)
+
 	// Handlers
 	healthHandler := handlers.NewHealthHandler(dbPool)
 	authHandler := handlers.NewAuthHandler(authRepo, tokenManager)
@@ -150,7 +237,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Server.Port,
-		Handler:      NewRouter(cfg.CORS, tokenManager, healthHandler, authHandler, userHandler),
+		Handler:      NewRouter(cfg.CORS, verifier, healthHandler, authHandler, userHandler),
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
 		IdleTimeout:  cfg.Server.IdleTimeout,
