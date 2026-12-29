@@ -13,120 +13,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// var (
-// 	ErrUserNotFound  = errors.New("user not found")
-// 	ErrInvalidCursor = errors.New("invalid cursor")
-// )
-
-// type User struct {
-// 	ID           string    `json:"id"`
-// 	Email        string    `json:"email"`
-// 	FirstName    string    `json:"first_name"`
-// 	LastName     string    `json:"last_name"`
-// 	PasswordHash string    `json:"-"`
-// 	UserActive   bool      `json:"user_active"`
-// 	CreatedAt    time.Time `json:"created_at"`
-// 	UpdatedAt    time.Time `json:"updated_at"`
-// }
-
-// type UserRepository struct {
-// 	db *pgxpool.Pool
-// }
-
-// func NewUserRepository(db *pgxpool.Pool) *UserRepository {
-// 	return &UserRepository{db: db}
-// }
-
-// func EncodeCursor(createdAt time.Time, id string) string {
-// 	raw := fmt.Sprintf("%s|%s", createdAt.UTC().Format(time.RFC3339Nano), id)
-// 	return base64.URLEncoding.EncodeToString([]byte(raw))
-// }
-
-// func DecodeCursor(cursor string) (time.Time, string, error) {
-// 	decoded, err := base64.URLEncoding.DecodeString(cursor)
-// 	if err != nil {
-// 		return time.Time{}, "", ErrInvalidCursor
-// 	}
-
-// 	parts := strings.SplitN(string(decoded), "|", 2)
-// 	if len(parts) != 2 || parts[1] == "" {
-// 		return time.Time{}, "", ErrInvalidCursor
-// 	}
-
-// 	ts, err := time.Parse(time.RFC3339Nano, parts[0])
-// 	if err != nil {
-// 		return time.Time{}, "", ErrInvalidCursor
-// 	}
-
-// 	return ts, parts[1], nil
-// }
-
-// func (r *UserRepository) ListPaginated(ctx context.Context, cursor string, limit int) ([]User, string, error) {
-// 	var (
-// 		cursorTime *time.Time
-// 		cursorID   *string
-// 	)
-
-// 	if cursor != "" {
-// 		ts, id, err := DecodeCursor(cursor)
-// 		if err != nil {
-// 			return nil, "", err
-// 		}
-// 		cursorTime = &ts
-// 		cursorID = &id
-// 	}
-
-// 	query := `
-// 		SELECT id, email, first_name, last_name, user_active, created_at, updated_at
-// 		FROM users
-// 		WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1, $2))
-// 		ORDER BY created_at DESC, id DESC
-// 		LIMIT $3
-// 	`
-
-// 	rows, err := r.db.Query(ctx, query, cursorTime, cursorID, limit+1)
-// 	if err != nil {
-// 		return nil, "", err
-// 	}
-// 	defer rows.Close()
-
-// 	users := make([]User, 0, limit)
-// 	for rows.Next() {
-// 		var u User
-// 		if err := rows.Scan(
-// 			&u.ID,
-// 			&u.Email,
-// 			&u.FirstName,
-// 			&u.LastName,
-// 			&u.UserActive,
-// 			&u.CreatedAt,
-// 			&u.UpdatedAt,
-// 		); err != nil {
-// 			return nil, "", err
-// 		}
-// 		users = append(users, u)
-// 	}
-
-// 	if err := rows.Err(); err != nil {
-// 		return nil, "", err
-// 	}
-
-// 	var nextCursor string
-// 	if len(users) > limit {
-// 		users = users[:limit]
-// 		last := users[len(users)-1]
-// 		nextCursor = EncodeCursor(last.CreatedAt, last.ID)
-// 	}
-
-// 	return users, nextCursor, nil
-// }
-
-// #############################################################################################################
-
 var (
-	ErrUserNotFound  = errors.New("user not found")
-	ErrInvalidCursor = errors.New("invalid cursor")
+	ErrUserNotFound    = errors.New("user not found")
+	ErrInvalidCursor   = errors.New("invalid cursor")
+	ErrSSOUserInactive = errors.New("sso user account is inactive")
 )
+
+const ssoManagedPasswordSentinel = "!okta-sso-managed!"
 
 type User struct {
 	ID           string    `json:"id"`
@@ -307,4 +200,70 @@ func (r *UserRepository) Delete(ctx context.Context, id string) error {
 		return ErrUserNotFound
 	}
 	return nil
+}
+
+// UpsertSSOUser performs Just-In-Time (JIT) provisioning for authenticated Okta SSO users.
+//
+// Key Design Rationale:
+//
+//   - Non-loginable Password Sentinel: Inserts "!okta-sso-managed!" into users.password on first
+//     SSO login so bcrypt.CompareHashAndPassword in local POST /api/v1/auth/login always rejects
+//     direct password login attempts on SSO-provisioned accounts. Deliberately omits password from
+//     the ON CONFLICT (email) DO UPDATE clause so an existing local user who links Okta SSO does
+//     not lose their local password.
+//
+//   - Safe Name Defaults: Normalizes email (TrimSpace + ToLower) and falls back to the email
+//     prefix (before '@') for first_name and "SSO" for last_name if Okta's access token omits
+//     given_name or family_name, satisfying NOT NULL columns cleanly.
+//
+//   - Deactivated User Guard: Checks if !u.UserActive after the upsert and returns
+//     ErrSSOUserInactive, ensuring admins can revoke an SSO user's API access immediately in
+//     PostgreSQL.
+
+func (r *UserRepository) UpsertSSOUser(ctx context.Context, email, firstName, lastName, role string) (*User, error) {
+	normalizedEmail := strings.TrimSpace(strings.ToLower(email))
+	if normalizedEmail == "" {
+		return nil, errors.New("sso user email is required")
+	}
+
+	first := strings.TrimSpace(firstName)
+	if first == "" {
+		if localPart, _, ok := strings.Cut(normalizedEmail, "@"); ok && localPart != "" {
+			first = localPart
+		} else {
+			first = "Okta"
+		}
+	}
+
+	last := strings.TrimSpace(lastName)
+	if last == "" {
+		last = "SSO"
+	}
+
+	if role == "" {
+		role = "user"
+	}
+
+	query := `
+		INSERT INTO users (email, first_name, last_name, password, role, user_active)
+		VALUES ($1, $2, $3, $4, $5, TRUE)
+		ON CONFLICT (email) DO UPDATE
+		SET role = EXCLUDED.role,
+		    updated_at = CURRENT_TIMESTAMP
+		RETURNING id, email, first_name, last_name, role, user_active, created_at, updated_at
+	`
+
+	var u User
+	err := r.db.QueryRow(ctx, query, normalizedEmail, first, last, ssoManagedPasswordSentinel, role).Scan(
+		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.Role, &u.UserActive, &u.CreatedAt, &u.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if !u.UserActive {
+		return nil, ErrSSOUserInactive
+	}
+
+	return &u, nil
 }
