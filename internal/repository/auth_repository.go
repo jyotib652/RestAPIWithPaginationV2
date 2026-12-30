@@ -265,6 +265,33 @@ func (r *AuthRepository) RevokeRefreshToken(ctx context.Context, tokenHash strin
 	return err
 }
 
+// DeleteExpiredOrRevokedTokens purges dead refresh_tokens rows to prevent unbounded table and index bloat.
+//
+// Why this is needed despite existing revocation/expiry checks:
+//   - RotateRefreshToken marks old tokens `revoked = TRUE` and inserts a replacement row on every refresh,
+//     while Logout and replay detection also set `revoked = TRUE` without deleting rows.
+//   - Without periodic physical deletion, `refresh_tokens` accumulates millions of dead rows over time,
+//     degrading PostgreSQL B-tree index write throughput and vacuum performance.
+//   - Retaining recently revoked tokens for `revokedRetention` (e.g., 7 days) ensures replay-attack
+//     detection (`ErrTokenReuseDetected`) still catches stolen tokens replayed shortly after rotation,
+//     while expired tokens (`expires_at <= NOW()`) are safe to delete immediately.
+func (r *AuthRepository) DeleteExpiredOrRevokedTokens(ctx context.Context, revokedRetention time.Duration) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, txTimeout)
+	defer cancel()
+
+	cutoff := time.Now().UTC().Add(-revokedRetention)
+	const q = `
+		DELETE FROM refresh_tokens
+		WHERE expires_at <= NOW()
+		   OR (revoked = TRUE AND created_at < $1)
+	`
+	cmd, err := r.db.Exec(ctx, q, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return cmd.RowsAffected(), nil
+}
+
 // Note:
 // This auth_repository.go
 // Stores family_id explicitly on login and preserves it across rotations while revoking the entire family if a revoked token is replayed.

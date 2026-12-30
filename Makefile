@@ -91,6 +91,15 @@ test_unit:
 
 ## test: runs all unit + integration tests and prints total statement coverage
 test:
-	TEST_DSN="$(TEST_DSN)" go test -coverprofile=coverage.out ./internal/... && \
+	TEST_DSN="$(TEST_DSN)" go test -count=1 -coverprofile=coverage.out ./internal/... && \
 	go tool cover -func=coverage.out | tail -n 1 && \
 	rm -f coverage.out
+
+# # This command will always cache the result:
+# 	TEST_DSN="$(TEST_DSN)" go test -coverprofile=coverage.out ./internal/... && \
+# 	go tool cover -func=coverage.out | tail -n 1 && \
+# 	rm -f coverage.out
+# # If you want to run all the tests each time without any cache then use -count=1 flag
+# 	TEST_DSN="$(TEST_DSN)" go test -count=1 -coverprofile=coverage.out ./internal/... && \
+# 	go tool cover -func=coverage.out | tail -n 1 && \
+# 	rm -f coverage.out

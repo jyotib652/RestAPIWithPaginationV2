@@ -235,6 +235,15 @@ func main() {
 	authHandler := handlers.NewAuthHandler(authRepo, tokenManager)
 	userHandler := handlers.NewUserHandler(userRepo)
 
+	// Start lightweight background refresh_tokens cleanup worker (zero external dependencies)
+	cleanerCtx, cancelCleaner := context.WithCancel(context.Background())
+	tokenCleaner := repository.NewTokenCleaner(
+		authRepo,
+		repository.DefaultCleanupInterval,
+		repository.DefaultRevokedRetention,
+	)
+	tokenCleaner.Start(cleanerCtx)
+
 	srv := &http.Server{
 		Addr:         ":" + cfg.Server.Port,
 		Handler:      NewRouter(cfg.CORS, verifier, healthHandler, authHandler, userHandler),
@@ -255,6 +264,9 @@ func main() {
 	<-quit
 
 	log.Info().Msg("shutting down server...")
+	cancelCleaner()
+	tokenCleaner.Stop()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
