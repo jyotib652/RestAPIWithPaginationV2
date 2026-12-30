@@ -18,6 +18,7 @@ Built with **Go (`net/http` + `chi/v5`)**, **PostgreSQL (`pgx/v5`)**, **`zerolog
 8. [Deep Dive: Pragmatic Interfaces & Testing Strategy](#8-deep-dive-pragmatic-interfaces--testing-strategy)
 9. [End-to-End Request Lifecycle](#9-end-to-end-request-lifecycle)
 10. [Deep Dive: Okta OIDC Enterprise SSO Architecture & Implementation Plan](#10-deep-dive-okta-oidc-enterprise-sso-architecture--implementation-plan)
+11. [Step-by-Step Okta Admin Console Setup & End-to-End Testing Guide](#11-step-by-step-okta-admin-console-setup--end-to-end-testing-guide)
 
 ---
 
@@ -425,7 +426,7 @@ In OAuth 2.0 and OpenID Connect (OIDC), APIs should validate **Access Tokens** (
      * **Okta SSO Path (`OktaVerifier.ParseAccessToken`):** When a client sends an Okta RS256 Access Token, Okta's raw `sub` claim is an external Okta user ID (e.g., `00u1abc2def3...`). `OktaVerifier` upserts that user into PostgreSQL `users` by `email`, retrieves the local PostgreSQL `users.id` (UUID), and assigns `AuthClaims.Subject = dbUser.ID` on the **in-memory `AuthClaims` struct** stored in `r.Context()`.
    * **Unified Downstream Contract:** Both paths produce an `AuthClaims` struct where `Subject` is always the local PostgreSQL `users.id` and `Role` is `admin`, `viewer`, or `user`, so `RequireRole` and `UserHandler` operate identically regardless of whether the request came from a local JWT or Okta SSO.
 
-### 10.4 Implementation Plan (Dual-Mode Auth + JIT User Sync)
+### 10.4 Implementation Summary (Dual-Mode Auth + JIT User Sync)
 
 1. **Dependencies:**
    * Installed `github.com/coreos/go-oidc/v3` for OIDC discovery and automatic JWKS public-key caching/rotation.
@@ -443,3 +444,112 @@ In OAuth 2.0 and OpenID Connect (OIDC), APIs should validate **Access Tokens** (
    * Defines a minimal consumer-side `UserSyncer` interface (`UpsertSSOUser(ctx context.Context, email, firstName, lastName, role string) (*models.User, error)`) satisfied implicitly by `*models.UserRepository`.
    * On valid Okta authentication, upserts the SSO user into PostgreSQL (`INSERT INTO users ... ON CONFLICT (email) DO UPDATE SET role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP RETURNING id, ...`) using a non-loginable sentinel password hash (`!okta-sso-managed!`) so `password NOT NULL` and `role CHECK` constraints remain intact without schema migrations.
    * Replaces `AuthClaims.Subject` with the local PostgreSQL `users.id` so SSO users appear in cursor-paginated `GET /api/v1/users` responses and can be queried via `GET /api/v1/users/{id}`.
+
+---
+
+## 11. Step-by-Step Okta Admin Console Setup & End-to-End Testing Guide
+
+Use this reference guide whenever you obtain a business/work or educational email address and want to sign up for the **Okta Integrator Free Plan** (`developer.okta.com`) to test a real Okta Access Token end-to-end against this API.
+
+> **Tip:** Even without a business email right now, your `internal/auth/okta_test.go` test suite already simulates a full OIDC discovery + RSA-2048 JWKS server locally—so every line of your Okta signature verification, audience check, group mapping, and JIT sync logic is already verified and portfolio-ready!
+
+### Prerequisites & Free Plan Notes
+* **Cost:** Completely free (no credit card required) via the **Okta Integrator Free Plan**.
+* **Limits:** Up to **10 active users**, includes the `default` Custom Authorization Server (`api://default`), custom claims, and Token Preview.
+* **Email Requirement:** Okta's sign-up form requires a **work, custom domain, or educational (`.edu`/university) email address** (consumer addresses like `@gmail.com` or `@yahoo.com` are rejected).
+* **Inactivity Policy:** The org does not expire on a fixed trial clock, but deactivates if no user signs in for **90 consecutive days**.
+
+---
+
+### Step 1: Create Groups & Assign Users in Okta
+Your `OktaVerifier` inspects the `groups` claim for `app-admins` and `app-viewers` (matching `OKTA_ADMIN_GROUP` and `OKTA_VIEWER_GROUP`).
+
+1. Sign in to your **Okta Admin Console** (`https://<your-okta-domain>.okta.com`).
+2. In the left navigation menu, go to **Directory > Groups** and click **Add group**:
+   * Create **`app-admins`** (maps to `auth.RoleAdmin` -> full read/write/delete access).
+   * Create **`app-viewers`** (maps to `auth.RoleViewer` -> read-only access on `GET /api/v1/users`).
+   * *(Any authenticated Okta user not in these two groups automatically defaults to `auth.RoleUser`.)*
+3. Click into **`app-admins`** (or `app-viewers`), click **Assign people**, and assign your Okta test user.
+
+### Step 2: Verify the `default` Custom Authorization Server
+Okta's `default` custom authorization server uses `api://default` as its audience, matching your `OKTA_AUDIENCE=api://default` default setting.
+
+1. Go to **Security > API** in the left navigation menu.
+2. Click on the **`default`** Authorization Server.
+3. On the **Settings** tab, note and verify:
+   * **Issuer:** Copy this exact URL (format: `https://<your-okta-domain>.okta.com/oauth2/default`).
+   * **Audience:** Confirm it is set to **`api://default`**.
+
+### Step 3: Add `groups` and `email` Claims to the Access Token
+By default, Okta Access Tokens do not include a `groups` array or `email` claim unless you explicitly configure them on the Authorization Server.
+
+1. Inside **Security > API > `default`**, open the **Claims** tab and click **Add Claim** to add the `groups` claim:
+   * **Name:** `groups`
+   * **Include in token type:** **Access Token** (Always)
+   * **Value type:** **Groups**
+   * **Filter:** Select **Matches regex** and enter `.*` *(for production, narrow this to `^app-.*` so only application-specific groups are included in the token)*.
+   * **Include in:** Any scope
+   * Click **Create**.
+2. Click **Add Claim** again to add an explicit `email` claim (recommended so `rawClaims.Email` is always populated directly, though `OktaVerifier` also falls back to `sub` if `sub` contains `@`):
+   * **Name:** `email`
+   * **Include in token type:** **Access Token** (Always)
+   * **Value type:** **Expression**
+   * **Value:** `user.email`
+   * **Include in:** Any scope
+   * Click **Create**.
+
+### Step 4: Register an OIDC Application & Check Access Policies
+1. Go to **Applications > Applications** and click **Create App Integration**:
+   * **Sign-in method:** **OIDC - OpenID Connect**
+   * **Application type:** **Single-Page Application (SPA)** (or **Web Application**)
+   * **App integration name:** `RestApiWithPaginationV2`
+   * **Grant type:** Ensure **Authorization Code** is checked.
+   * **Sign-in redirect URIs:** `http://localhost:3000/login/callback`
+   * **Assignments:** Select **Allow everyone in your organization to access** (or assign your test user/groups) and click **Save**.
+   * Copy the generated **Client ID** (used in Step 5).
+2. Return to **Security > API > `default` > Access Policies**:
+   * Confirm there is an active policy assigned to **All clients** (or `RestApiWithPaginationV2`) with a rule allowing **Authorization Code** grant for **Any user assigned the app**.
+
+### Step 5: Generate a Real Access Token Using Okta Token Preview
+You can mint a real RS256 Okta Access Token directly inside the Okta Admin Console without needing a running frontend app:
+
+1. Go to **Security > API > `default` > Token Preview**.
+2. Fill in the preview fields:
+   * **OAuth/OIDC client:** Select `RestApiWithPaginationV2`
+   * **Grant type:** `Authorization Code`
+   * **User:** Type and select your assigned test user (e.g., the user in `app-admins`)
+   * **Scopes:** Type `openid` and `profile` (or `email`)
+3. Click **Preview Token**.
+4. Inspect the decoded payload to verify `"aud": "api://default"`, `"email"`, and `"groups": ["Everyone", "app-admins"]`, then copy the raw **Access Token** JWT string *(do not copy the ID Token)*.
+
+### Step 6: Run & Verify End-to-End Against `RestApiWithPaginationV2`
+1. Set `OKTA_ISSUER` in your `.env` file (and restart the server via `go run ./cmd/api` or `make up_build`):
+   ```env
+   OKTA_ISSUER=https://<your-okta-domain>.okta.com/oauth2/default
+   OKTA_AUDIENCE=api://default
+   OKTA_ADMIN_GROUP=app-admins
+   OKTA_VIEWER_GROUP=app-viewers
+   ```
+2. Confirm the startup log outputs:
+   ```text
+   okta oidc enterprise SSO enabled (dual-mode with local JWT fallback)
+   ```
+3. Run end-to-end `curl` verification:
+   ```bash
+   # 1. Fetch paginated users with Okta Access Token (triggers JIT upsert into PostgreSQL users table)
+   curl -i "http://localhost:8080/api/v1/users?limit=5" \
+     -H "Authorization: Bearer <OKTA_ACCESS_TOKEN>"
+
+   # 2. Test RBAC enforcement:
+   #    - User in app-admins -> returns 201 Created
+   #    - User in app-viewers -> returns 403 Forbidden
+   curl -i -X POST http://localhost:8080/api/v1/users \
+     -H "Authorization: Bearer <OKTA_ACCESS_TOKEN>" \
+     -H "Content-Type: application/json" \
+     -d '{"email":"createdbyokta@example.com","first_name":"Okta","last_name":"Created","password":"password123","role":"viewer"}'
+
+   # 3. Verify Dual-Mode Fallback: local HS256 JWT login still works simultaneously
+   curl -s -X POST http://localhost:8080/api/v1/auth/login \
+     -H "Content-Type: application/json" \
+     -d '{"email":"admin@example.com","password":"secret"}'
+   ```
