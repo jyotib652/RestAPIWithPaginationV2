@@ -44,7 +44,7 @@
 # 	PGPASSWORD=postgres psql -U postgres -h localhost -c "CREATE DATABASE users_test;"
 # 	PGPASSWORD=postgres psql -U postgres -h localhost -d users_test -f RestApiWithPaginationV2/DatabaseQuery.sql
 
-.PHONY: up up_build down build_restapiwithpagination test_db_init docker_test_db_init test test_unit
+.PHONY: up up_build down build_restapiwithpagination test_db_init docker_test_db_init test test_unit race
 
 REST_API_WITH_PAGINATION=restApiWithPaginationApp
 TEST_DSN=postgres://postgres:postgres@localhost:5432/users_test?sslmode=disable
@@ -103,3 +103,8 @@ test:
 # 	TEST_DSN="$(TEST_DSN)" go test -count=1 -coverprofile=coverage.out ./internal/... && \
 # 	go tool cover -func=coverage.out | tail -n 1 && \
 # 	rm -f coverage.out
+
+
+## race: TokenCleaner goroutine is already covered and tested in token_cleaner_test.go, and you can verify there are zero race conditions by running Go's race detector (-race).
+race:
+	TEST_DSN="$(TEST_DSN)" go test -race -count=1 ./internal/...
